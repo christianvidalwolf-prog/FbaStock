@@ -341,21 +341,21 @@ def safe_f(val):
 
 
 # Configuration
+WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 CSV_URL = "https://app.sellerboard.com/es/automation/reports?id=a1a2f4284b8043c39964edfe3cef86ca&format=csv&t=bbc9d347dff7407dbd01c90884f31121"
-OUTPUT_JSON = "/Users/christianvidalwolf/Stock/fba-replenishment/public/data.json"
-OUTPUT_JSON_DIST = "/Users/christianvidalwolf/Stock/fba-replenishment/dist/data.json"
-WORK_DIR = "/Users/christianvidalwolf/Stock"
+OUTPUT_JSON = os.path.join(WORK_DIR, "fba-replenishment", "public", "data.json")
+OUTPUT_JSON_DIST = os.path.join(WORK_DIR, "fba-replenishment", "dist", "data.json")
 LOCAL_SELLERBOARD_DIR = os.path.join(WORK_DIR, "sellerboard_backups")
 USB_SELLERBOARD_DIR = "/Volumes/USB SSD/Ficheros sellerboard"
 SELLERBOARD_DIRS = [LOCAL_SELLERBOARD_DIR, USB_SELLERBOARD_DIR]
 RETENTION_DAYS = 60
 RETENTION_SECONDS = RETENTION_DAYS * 24 * 60 * 60
 
-# Sales data URLs from SellerBoard
+# Sales data URLs from SellerBoard (legacy fallback)
 SALES_URL = "https://app.sellerboard.com/es/automation/reports?id=a258a124dd524541be35028b6a172013&format=csv&t=bbc9d347dff7407dbd01c90884f31121"
 
-VENTAS_FILE = "/Users/christianvidalwolf/Stock/Ventas 365.xlsx"
-VENTAS_60_FILE = "/Users/christianvidalwolf/Stock/ventas 60 dias.xlsx"
+VENTAS_FILE = os.path.join(WORK_DIR, "Ventas 365.xlsx")
+VENTAS_60_FILE = os.path.join(WORK_DIR, "ventas 60 dias.xlsx")
 SALES_HISTORY_FILE = os.path.join(LOCAL_SELLERBOARD_DIR, "sales_history.csv")
 USB_SALES_HISTORY_FILE = os.path.join(USB_SELLERBOARD_DIR, "sales_history.csv")
 
@@ -774,14 +774,26 @@ def get_sellerboard_report(prefix, url):
 
 
 
-def download_and_save_sales():
-    """Download today's sales from SellerBoard and save to a local snapshot."""
+def download_and_save_sales(sp_client=None, active_marketplaces=None):
+    """Download last 30 days of sales across all EU marketplaces from Amazon SP-API and update sales_history.csv."""
     try:
-        _, sales_file = get_sellerboard_report("sellerboard_ventas", SALES_URL)
-        return sales_file
+        from sp_api_client import SPAPIClient
+
+        client = sp_client or SPAPIClient()
+        sales_df = client.fetch_orders_daily_sales(
+            days=30, active_marketplaces=active_marketplaces
+        )
+        if not sales_df.empty:
+            timestamp = pd.Timestamp.now().strftime("%Y-%m-%d")
+            csv_text = sales_df.to_csv(index=False)
+            sales_file = save_sellerboard_snapshot("sellerboard_ventas", timestamp, csv_text)
+            print(f"Saved SP-API sales snapshot to {sales_file}")
+            return sales_file
+        print("SP-API returned 0 order rows for the last 30 days.")
+        return None
     except Exception as e:
-        print(f"Exception downloading sales: {e}")
-    return None
+        print(f"Exception downloading sales from SP-API: {e}")
+        return None
 
 
 def get_sales_data():
@@ -932,23 +944,48 @@ def get_sales_data():
 
 
 def sync():
+    from sp_api_client import SPAPIClient
+
+    sp_client = SPAPIClient()
+    active_marketplaces = sp_client.get_active_marketplaces()
+    print(f"SP-API active marketplaces ({len(active_marketplaces)}): {sorted(active_marketplaces.keys())}")
+
     supplier_stocks = download_supplier_data()
 
-    # Download and save today's sales to build historical record
-    today_file = download_and_save_sales()
+    # Download and save last 30d sales across all active marketplaces from SP-API
+    today_file = download_and_save_sales(sp_client=sp_client, active_marketplaces=active_marketplaces)
 
     # Build sales history from all available CSV files
     sales_365_sku_map, sales_60_sku_map, sales_30_sku_map, sales_7_sku_map, sales_365_asin_map, sales_7_asin_map = get_sales_data()
 
-    print(f"Fetching FBA report...")
+    print("Fetching total FBA inventory from Amazon SP-API (EU + UK)...")
     try:
-        inventory_text, inventory_file = get_sellerboard_report(
-            "sellerboard_inventory", CSV_URL
-        )
-        print(f"Reading inventory from {inventory_file}")
+        rows = sp_client.fetch_fba_inventory_total(active_marketplaces=active_marketplaces)
 
-        reader = csv.DictReader(inventory_text.splitlines())
-        rows = list(reader)
+        # Enrich velocity, days_left, and recommended reorder quantity from SP-API sales
+        for row in rows:
+            sku = row["SKU"]
+            s30 = sales_30_sku_map.get(sku, 0)
+            s60 = sales_60_sku_map.get(sku, 0)
+            velocity = (s30 / 30.0) if s30 > 0 else ((s60 / 60.0) if s60 > 0 else 0.0)
+            effective_stock = (
+                safe_f(row.get("FBA/FBM Stock", 0))
+                + safe_f(row.get("Sent  to FBA", 0))
+                + safe_f(row.get("Reserved", 0))
+            )
+            days_left = round(effective_stock / velocity) if velocity > 0 else 999
+            rec_qty = max(0, round(velocity * 45 - effective_stock)) if velocity > 0 else 0
+            row["Estimated Sales Velocity"] = round(velocity, 4)
+            row["Days  of stock  left"] = days_left
+            row["Recommended quantity for  reordering"] = rec_qty
+
+        # Save local snapshot CSV for audit/backup consistency
+        if rows:
+            timestamp = pd.Timestamp.now().strftime("%Y-%m-%d")
+            inv_csv = pd.DataFrame(rows).to_csv(index=False)
+            inv_file = save_sellerboard_snapshot("sellerboard_inventory", timestamp, inv_csv)
+            print(f"Saved SP-API FBA inventory snapshot to {inv_file}")
+
         existing_titles_by_sku = load_existing_titles_by_sku()
 
         # ── ASIN-based lookup maps (built from the FULL inventory, not just FBA rows) ──
