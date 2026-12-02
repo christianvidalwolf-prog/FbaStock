@@ -423,9 +423,20 @@ def load_existing_titles_by_sku():
     return titles
 
 
+SUPPLIER_STOCK_DIR = "/Users/christianvidalwolf/Stock"
+
+
 def get_latest_dataweb_file():
-    files = sorted(glob.glob(os.path.join(WORK_DIR, "DataWeb*.csv")))
-    for path in reversed(files):
+    candidates = []
+    for search_dir in (WORK_DIR, SUPPLIER_STOCK_DIR):
+        if os.path.isdir(search_dir):
+            candidates.extend(glob.glob(os.path.join(search_dir, "DataWeb*.csv")))
+    # Sort by basename (date in DataWebYYYYMMDD.csv) then mtime
+    candidates = sorted(
+        set(candidates),
+        key=lambda p: (os.path.basename(p), os.path.getmtime(p)),
+    )
+    for path in reversed(candidates):
         if os.path.getsize(path) > 0:
             return path
     return None
