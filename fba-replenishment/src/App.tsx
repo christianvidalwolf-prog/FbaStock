@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import Papa from 'papaparse';
 
@@ -81,6 +81,116 @@ function isSlowMovingProduct(product: Product) {
   if (product.stock_amz < sales60) return false;
 
   return !!product.is_slow_moving || (product.stock_amz > 0 && (sales60 === 0 || product.days_left > 90));
+}
+
+type NumericOp = 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'between';
+type SalesPeriod = '7d' | '30d' | '60d' | '365d';
+
+const NUMERIC_COLUMNS = new Set(['sales_60', 'sales_365', 'stock_amz', 'velocity', 'days_left', 'supp_stock', 'final_rec', 'roi']);
+
+interface ParsedNumericFilter {
+  period?: SalesPeriod;
+  op: NumericOp;
+  val1: number;
+  val2?: number;
+}
+
+function parseNumericFilter(raw: string): ParsedNumericFilter | null {
+  if (!raw) return null;
+  let period: SalesPeriod | undefined;
+  let expr = raw.trim();
+  if (expr.includes('|')) {
+    const [p, rest] = expr.split('|', 2);
+    if (p === '7d' || p === '30d' || p === '60d' || p === '365d') {
+      period = p;
+    }
+    expr = rest;
+  }
+  const parts = expr.split(':');
+  const op = parts[0] as NumericOp;
+  if (!['gt', 'gte', 'lt', 'lte', 'eq', 'between'].includes(op)) return null;
+  const val1 = Number(parts[1]);
+  if (Number.isNaN(val1)) return null;
+  if (op === 'between') {
+    const val2 = Number(parts[2]);
+    if (Number.isNaN(val2)) return null;
+    return { period, op, val1, val2 };
+  }
+  return { period, op, val1 };
+}
+
+function matchesNumericValue(cellValue: number, filter: ParsedNumericFilter): boolean {
+  switch (filter.op) {
+    case 'gt': return cellValue > filter.val1;
+    case 'gte': return cellValue >= filter.val1;
+    case 'lt': return cellValue < filter.val1;
+    case 'lte': return cellValue <= filter.val1;
+    case 'eq': return cellValue === filter.val1;
+    case 'between': return cellValue >= filter.val1 && cellValue <= (filter.val2 ?? filter.val1);
+  }
+}
+
+function formatNumericFilterBadge(raw: string): string {
+  const parsed = parseNumericFilter(raw);
+  if (!parsed) return raw;
+  const opSymbol: Record<NumericOp, string> = {
+    gt: '>',
+    gte: '≥',
+    lt: '<',
+    lte: '≤',
+    eq: '=',
+    between: '',
+  };
+  const prefix = parsed.period ? `${parsed.period} ` : '';
+  if (parsed.op === 'between') {
+    return `${prefix}${parsed.val1}–${parsed.val2}`;
+  }
+  return `${prefix}${opSymbol[parsed.op]}${parsed.val1}`;
+}
+
+function matchesProductColumnFilters(p: Product, columnFilters: { [key: string]: string }): boolean {
+  for (const [col, value] of Object.entries(columnFilters)) {
+    if (!value) continue;
+    if (NUMERIC_COLUMNS.has(col)) {
+      const parsed = parseNumericFilter(value);
+      let cellValue = 0;
+      if (col === 'sales_60') {
+        const period = parsed?.period ?? '60d';
+        if (period === '7d') cellValue = p.sales_7 || 0;
+        else if (period === '30d') cellValue = p.sales_30 || 0;
+        else if (period === '365d') cellValue = p.sales_365 || 0;
+        else cellValue = p.sales_60 || 0;
+      } else if (col === 'sales_365') {
+        cellValue = p.sales_365 || 0;
+      } else if (col === 'stock_amz') {
+        cellValue = p.stock_amz;
+      } else if (col === 'velocity') {
+        cellValue = p.velocity;
+      } else if (col === 'days_left') {
+        cellValue = p.days_left;
+      } else if (col === 'supp_stock') {
+        cellValue = p.supp_stock;
+      } else if (col === 'final_rec') {
+        cellValue = p.final_rec;
+      } else if (col === 'roi') {
+        cellValue = p.roi;
+      }
+
+      if (parsed) {
+        if (!matchesNumericValue(cellValue, parsed)) return false;
+      } else if (!cellValue.toString().includes(value.toLowerCase())) {
+        return false;
+      }
+    } else {
+      const lowerValue = value.toLowerCase();
+      let textValue = '';
+      if (col === 'sku') textValue = `${p.sku} ${p.title} ${p.asin}`;
+      else if (col === 'title') textValue = p.title;
+      else if (col === 'asin') textValue = p.asin;
+      if (!textValue.toLowerCase().includes(lowerValue)) return false;
+    }
+  }
+  return true;
 }
 
 function App() {
@@ -353,32 +463,7 @@ function App() {
     // 2. Column Filters
     let columnFiltered = filtered;
     if (Object.keys(columnFilters).length > 0) {
-      columnFiltered = filtered.filter(p => {
-        for (const [col, value] of Object.entries(columnFilters)) {
-          if (!value) continue;
-          const lowerValue = value.toLowerCase();
-          let cellValue: string | number;
-          switch (col) {
-            case 'sku': cellValue = p.sku; break;
-            case 'title': cellValue = p.title; break;
-            case 'asin': cellValue = p.asin; break;
-            case 'sales_365': cellValue = p.sales_365 || 0; break;
-            case 'stock_amz': cellValue = p.stock_amz; break;
-            case 'velocity': cellValue = p.velocity; break;
-            case 'days_left': cellValue = p.days_left; break;
-            case 'supp_stock': cellValue = p.supp_stock; break;
-            case 'final_rec': cellValue = p.final_rec; break;
-            case 'roi': cellValue = p.roi; break;
-            default: cellValue = '';
-          }
-          if (typeof cellValue === 'number') {
-            if (!cellValue.toString().includes(lowerValue)) return false;
-          } else {
-            if (!cellValue.toLowerCase().includes(lowerValue)) return false;
-          }
-        }
-        return true;
-      });
+      columnFiltered = filtered.filter(p => matchesProductColumnFilters(p, columnFilters));
     }
 
     // 3. Sorting (if user sorted)
@@ -390,6 +475,7 @@ function App() {
           case 'sku': aVal = a.sku; bVal = b.sku; break;
           case 'title': aVal = a.title; bVal = b.title; break;
           case 'asin': aVal = a.asin; bVal = b.asin; break;
+          case 'sales_60': aVal = a.sales_60 || 0; bVal = b.sales_60 || 0; break;
           case 'sales_365': aVal = a.sales_365 || 0; bVal = b.sales_365 || 0; break;
           case 'stock_amz': aVal = a.stock_amz; bVal = b.stock_amz; break;
           case 'velocity': aVal = a.velocity; bVal = b.velocity; break;
@@ -441,28 +527,7 @@ function App() {
     
     // Apply column filters
     if (Object.keys(columnFilters).length > 0) {
-      filtered = filtered.filter(p => {
-        for (const [col, value] of Object.entries(columnFilters)) {
-          if (!value) continue;
-          const lowerValue = value.toLowerCase();
-          let cellValue: string | number;
-          switch (col) {
-            case 'sku': cellValue = p.sku; break;
-            case 'title': cellValue = p.title; break;
-            case 'asin': cellValue = p.asin; break;
-            case 'sales_365': cellValue = p.sales_365 || 0; break;
-            case 'stock_amz': cellValue = p.stock_amz; break;
-            case 'roi': cellValue = p.roi; break;
-            default: cellValue = '';
-          }
-          if (typeof cellValue === 'number') {
-            if (!cellValue.toString().includes(lowerValue)) return false;
-          } else {
-            if (!cellValue.toLowerCase().includes(lowerValue)) return false;
-          }
-        }
-        return true;
-      });
+      filtered = filtered.filter(p => matchesProductColumnFilters(p, columnFilters));
     }
 
     // Apply sorting
@@ -474,6 +539,7 @@ function App() {
           case 'sku': aVal = a.sku; bVal = b.sku; break;
           case 'title': aVal = a.title; bVal = b.title; break;
           case 'asin': aVal = a.asin; bVal = b.asin; break;
+          case 'sales_60': aVal = a.sales_60 || 0; bVal = b.sales_60 || 0; break;
           case 'sales_365': aVal = a.sales_365 || 0; bVal = b.sales_365 || 0; break;
           case 'stock_amz': aVal = a.stock_amz; bVal = b.stock_amz; break;
           case 'roi': aVal = a.roi; bVal = b.roi; break;
@@ -733,7 +799,7 @@ function App() {
                       <tr className="bg-surface-container-low border-b border-outline-variant">
                         <TableHeaderSortable column="sku" label="PRODUCTO" sortConfig={sortConfig} onSort={handleSort} columnFilters={columnFilters} onFilter={handleColumnFilter} />
                         <TableHeaderSortable column="sales_60" label="VENTAS" sublabel="7d/30d/60d/365d" align="center" sortConfig={sortConfig} onSort={handleSort} columnFilters={columnFilters} onFilter={handleColumnFilter} />
-                        <TableHeaderSortable column="stock_amz" label="STOCK FBA" sublabel="SellerBoard" align="center" sortConfig={sortConfig} onSort={handleSort} columnFilters={columnFilters} onFilter={handleColumnFilter} />
+                        <TableHeaderSortable column="stock_amz" label="STOCK FBA" sublabel="SP-API" align="center" sortConfig={sortConfig} onSort={handleSort} columnFilters={columnFilters} onFilter={handleColumnFilter} />
                         <TableHeaderSortable column="velocity" label="COBER" sublabel="Días/Vel" align="center" sortConfig={sortConfig} onSort={handleSort} columnFilters={columnFilters} onFilter={handleColumnFilter} />
                         <TableHeaderSortable column="supp_stock" label="PROV" sublabel="Stock" align="center" sortConfig={sortConfig} onSort={handleSort} columnFilters={columnFilters} onFilter={handleColumnFilter} />
                         <TableHeaderSortable column="final_rec" label="PEDIR" sublabel="Uds" align="center" sortConfig={sortConfig} onSort={handleSort} columnFilters={columnFilters} onFilter={handleColumnFilter} />
@@ -1400,13 +1466,86 @@ function TableHeaderSortable({
 }) {
   const isActive = sortConfig?.column === column;
   const direction = isActive ? sortConfig.direction : null;
+  const isNumeric = NUMERIC_COLUMNS.has(column);
+  const isSales = column === 'sales_60';
+  const currentFilter = columnFilters[column] || '';
+
+  const [open, setOpen] = useState(false);
+  const [period, setPeriod] = useState<SalesPeriod>('60d');
+  const [op, setOp] = useState<NumericOp>('gte');
+  const [val1, setVal1] = useState('');
+  const [val2, setVal2] = useState('');
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [open]);
+
+  const openMenu = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const parsed = parseNumericFilter(currentFilter);
+    if (parsed) {
+      if (parsed.period) setPeriod(parsed.period);
+      setOp(parsed.op);
+      setVal1(String(parsed.val1));
+      setVal2(parsed.val2 !== undefined ? String(parsed.val2) : '');
+    } else {
+      setOp('gte');
+      setVal1('');
+      setVal2('');
+    }
+    setOpen(prev => !prev);
+  };
+
+  const applyFilter = (nextOp: NumericOp, nextVal1: string, nextVal2 = '', nextPeriod: SalesPeriod = period) => {
+    if (nextVal1.trim() === '') {
+      onFilter(column, '');
+      setOpen(false);
+      return;
+    }
+    const prefix = isSales ? `${nextPeriod}|` : '';
+    const encoded = nextOp === 'between'
+      ? `${prefix}between:${nextVal1.trim()}:${(nextVal2.trim() || nextVal1.trim())}`
+      : `${prefix}${nextOp}:${nextVal1.trim()}`;
+    onFilter(column, encoded);
+    setOpen(false);
+  };
+
+  const clearFilter = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    onFilter(column, '');
+    setVal1('');
+    setVal2('');
+    setOpen(false);
+  };
+
+  const presets: { label: string; op: NumericOp; v1: string }[] = isSales
+    ? [
+        { label: '= 0 (Sin ventas)', op: 'eq', v1: '0' },
+        { label: '> 0 (Con ventas)', op: 'gt', v1: '0' },
+        { label: '≥ 10 uds', op: 'gte', v1: '10' },
+        { label: '≥ 50 uds', op: 'gte', v1: '50' },
+      ]
+    : [
+        { label: '= 0 (Sin stock)', op: 'eq', v1: '0' },
+        { label: '> 0 (Con stock)', op: 'gt', v1: '0' },
+        { label: '≤ 5 uds', op: 'lte', v1: '5' },
+        { label: '≥ 10 uds', op: 'gte', v1: '10' },
+      ];
 
   return (
     <th className={`px-gutter py-3 ${align === 'center' ? 'text-center' : align === 'right' ? 'text-right' : 'text-left'}`}>
       <div className="flex flex-col gap-1">
         <button
           onClick={() => sortable && onSort(column)}
-          className={`flex items-center gap-1 text-label-caps text-on-surface-variant whitespace-nowrap hover:text-indigo-600 transition-colors ${sortable ? 'cursor-pointer' : 'cursor-default'}`}
+          className={`flex items-center gap-1 text-label-caps text-on-surface-variant whitespace-nowrap hover:text-indigo-600 transition-colors ${align === 'center' ? 'justify-center' : align === 'right' ? 'justify-end' : ''} ${sortable ? 'cursor-pointer' : 'cursor-default'}`}
         >
           {label}
           {sublabel && <span className="text-[9px] font-normal text-on-surface-variant/60 normal-case tracking-normal">{sublabel}</span>}
@@ -1416,15 +1555,144 @@ function TableHeaderSortable({
             </span>
           )}
         </button>
-        {filterable && (
+
+        {filterable && !isNumeric && (
           <input
             type="text"
             placeholder="🔍"
             className="w-full bg-white/50 border border-indigo-100 rounded-lg py-1 px-2 text-[10px] text-on-surface placeholder:text-slate-300 focus:outline-none focus:ring-1 focus:ring-indigo-300/40"
-            value={columnFilters[column] || ''}
+            value={currentFilter}
             onChange={(e) => onFilter(column, e.target.value)}
             onClick={(e) => e.stopPropagation()}
           />
+        )}
+
+        {filterable && isNumeric && (
+          <div className="relative" ref={menuRef}>
+            <div className="flex items-center justify-center gap-0.5">
+              <button
+                type="button"
+                onClick={openMenu}
+                className={`flex items-center justify-between gap-1 w-full rounded-lg py-1 px-2 text-[10px] font-semibold border transition-all cursor-pointer ${
+                  currentFilter
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                    : 'bg-white/70 text-slate-500 border-indigo-100 hover:border-indigo-300 hover:text-indigo-600'
+                }`}
+              >
+                <span className="truncate">
+                  {currentFilter ? formatNumericFilterBadge(currentFilter) : 'Filtrar'}
+                </span>
+                <span className="material-symbols-outlined text-[13px] shrink-0">arrow_drop_down</span>
+              </button>
+              {currentFilter && (
+                <button
+                  type="button"
+                  onClick={clearFilter}
+                  title="Limpiar filtro"
+                  className="p-0.5 rounded-md text-indigo-600 hover:bg-indigo-100 transition-colors cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[13px]">close</span>
+                </button>
+              )}
+            </div>
+
+            {open && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute left-1/2 -translate-x-1/2 top-full mt-1.5 w-56 bg-white rounded-2xl border border-indigo-100 shadow-xl p-3 z-50 text-left normal-case tracking-normal font-normal"
+              >
+                {isSales && (
+                  <div className="mb-2.5">
+                    <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Periodo</p>
+                    <div className="grid grid-cols-4 gap-1">
+                      {(['7d', '30d', '60d', '365d'] as SalesPeriod[]).map((p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          onClick={() => setPeriod(p)}
+                          className={`py-1 rounded-lg text-[10px] font-bold transition-colors cursor-pointer ${
+                            period === p
+                              ? 'bg-indigo-600 text-white'
+                              : 'bg-slate-100 text-slate-600 hover:bg-indigo-50'
+                          }`}
+                        >
+                          {p}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Filtros rápidos</p>
+                <div className="grid grid-cols-2 gap-1 mb-2.5">
+                  {presets.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => applyFilter(preset.op, preset.v1, '', period)}
+                      className="text-left px-2 py-1 rounded-lg text-[10px] font-medium bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 transition-colors cursor-pointer"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="border-t border-slate-100 pt-2">
+                  <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Condición</p>
+                  <select
+                    value={op}
+                    onChange={(e) => setOp(e.target.value as NumericOp)}
+                    className="w-full mb-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-[11px] text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                  >
+                    <option value="gte">Mayor o igual que (≥)</option>
+                    <option value="gt">Mayor que (&gt;)</option>
+                    <option value="lte">Menor o igual que (≤)</option>
+                    <option value="lt">Menor que (&lt;)</option>
+                    <option value="eq">Igual a (=)</option>
+                    <option value="between">Entre (mín – máx)</option>
+                  </select>
+
+                  <div className="flex gap-1.5 mb-2">
+                    <input
+                      type="number"
+                      placeholder={op === 'between' ? 'Mín' : 'Valor'}
+                      value={val1}
+                      onChange={(e) => setVal1(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && applyFilter(op, val1, val2, period)}
+                      className="w-full bg-white border border-slate-200 rounded-lg px-2 py-1 text-[11px] text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                    />
+                    {op === 'between' && (
+                      <input
+                        type="number"
+                        placeholder="Máx"
+                        value={val2}
+                        onChange={(e) => setVal2(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && applyFilter(op, val1, val2, period)}
+                        className="w-full bg-white border border-slate-200 rounded-lg px-2 py-1 text-[11px] text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                      />
+                    )}
+                  </div>
+
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => applyFilter(op, val1, val2, period)}
+                      className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold py-1.5 rounded-lg transition-colors cursor-pointer"
+                    >
+                      Aplicar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearFilter}
+                      className="px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-600 text-[11px] font-semibold py-1.5 rounded-lg transition-colors cursor-pointer"
+                    >
+                      Limpiar
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
         )}
       </div>
     </th>
