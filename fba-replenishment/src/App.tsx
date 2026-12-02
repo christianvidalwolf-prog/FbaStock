@@ -494,29 +494,35 @@ function App() {
       });
     }
 
-    // 4. Default Priority Sorting (only if no user sort)
-    return columnFiltered.sort((a, b) => {
-      const aNeeds = a.final_rec > 0;
-      const bNeeds = b.final_rec > 0;
-      
-      if (aNeeds && !bNeeds) return -1;
-      if (!aNeeds && bNeeds) return 1;
-      
-      if (aNeeds && bNeeds) {
-        const aZero = getEffectiveStock(a) === 0;
-        const bZero = getEffectiveStock(b) === 0;
-        
-        if (aZero && !bZero) return -1;
-        if (!aZero && bZero) return 1;
-        
-        if (aZero && bZero) {
-          return (b.sales_365 || 0) - (a.sales_365 || 0);
-        }
-        
-        return a.days_left - b.days_left;
+    // 4. Default Priority Sorting (Urgency + Sales + Supplier Stock)
+    const getUrgencyTier = (p: Product): number => {
+      const hasSupp = p.supp_stock > 0;
+      const needsReorder = p.final_rec > 0;
+      const effStock = getEffectiveStock(p);
+      if (needsReorder && hasSupp) {
+        if (effStock === 0 || p.days_left < 7) return 0; // Crítico con stock proveedor
+        if (p.days_left < 15) return 1;                   // Alerta con stock proveedor
+        return 2;                                         // Reposición normal con stock proveedor
       }
-      
-      return 0;
+      if (hasSupp) return 3;                              // Con stock proveedor sin reposición urgente
+      return 4;                                           // Sin stock proveedor
+    };
+
+    return columnFiltered.sort((a, b) => {
+      const tierDiff = getUrgencyTier(a) - getUrgencyTier(b);
+      if (tierDiff !== 0) return tierDiff;
+
+      // Within the same urgency tier, highest-selling products come first
+      const sales30Diff = (b.sales_30 || 0) - (a.sales_30 || 0);
+      if (sales30Diff !== 0) return sales30Diff;
+
+      const sales60Diff = (b.sales_60 || 0) - (a.sales_60 || 0);
+      if (sales60Diff !== 0) return sales60Diff;
+
+      const sales365Diff = (b.sales_365 || 0) - (a.sales_365 || 0);
+      if (sales365Diff !== 0) return sales365Diff;
+
+      return a.days_left - b.days_left;
     });
   })();
 
